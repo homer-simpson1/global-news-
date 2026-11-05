@@ -144,6 +144,17 @@ async function sendMorningPaperToDiscord(options = {}) {
     process.exit(1);
   }
 
+  // Hold until 08:00 Beijing time (only for scheduled runs; GitHub cron is delayed/irregular)
+  if (!isForce && process.env.GITHUB_EVENT_NAME === 'schedule') {
+    const bj = new Date(Date.now() + 8 * 3600 * 1000); // shift so UTC getters read Beijing time
+    const target = Date.UTC(bj.getUTCFullYear(), bj.getUTCMonth(), bj.getUTCDate(), 8, 0, 0) - 8 * 3600 * 1000;
+    const waitMs = target - Date.now();
+    if (waitMs > 0 && waitMs < 4 * 3600 * 1000) {
+      console.log(`Waiting ${Math.round(waitMs / 1000)}s until 08:00 Beijing time...`);
+      await new Promise(r => setTimeout(r, waitMs));
+    }
+  }
+
   const webhookUrl = getWebhookUrl();
   if (!webhookUrl) {
     console.error('\n[!] 提示：未检测到 Discord Webhook URL。');
