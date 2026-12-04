@@ -22,17 +22,17 @@ const StewardReportModal = dynamic(() => import('@/components/StewardReportModal
   ssr: false,
 });
 
-const REFRESH_INTERVAL_SECONDS = 3 * 60; // 3分钟 = 180秒自动静默轮询最新资讯
+const REFRESH_INTERVAL_SECONDS = 90; // 90秒自动静默轮询最新资讯
 
 const HOT_TAGS = [
+  { label: '#美联储利率', keyword: '美联储' },
   { label: '#美债收益率', keyword: '美债' },
-  { label: '#台积电2nm', keyword: '台积电' },
-  { label: '#红海集运', keyword: '红海' },
-  { label: '#五角大楼测谎', keyword: '五角大楼' },
-  { label: '#吉隆口岸抢通', keyword: '吉隆口岸' },
-  { label: '#王建军案', keyword: '王建军' },
-  { label: '#特别国债', keyword: '特别国债' },
-  { label: '#芯片管制', keyword: '商务部' },
+  { label: '#AI算力芯片', keyword: '芯片' },
+  { label: '#国际原油', keyword: '原油' },
+  { label: '#国际黄金', keyword: '黄金' },
+  { label: '#关税与管制', keyword: '关税' },
+  { label: '#央行与汇率', keyword: '人民币' },
+  { label: '#地缘战局', keyword: '伊朗' },
 ];
 
 type TimeFilterType = 'ALL' | 'TODAY' | 'PAST_24H' | 'HISTORIC';
@@ -99,13 +99,13 @@ function TerminalApp() {
     }
   };
 
-  // 加载与刷新最新数据 (非阻塞异步流式渲染，优先渲染核心资讯)
+  // 加载与刷新最新数据 (非阻塞异步流式渲染，优先渲染核心资讯；仅手动刷新带 force=true 穿透预热缓存)
   const loadData = async (isManual = false) => {
     if (isManual) setIsRefreshing(true);
 
-    const cacheBuster = `force=true&_t=${Date.now()}`;
-    const newsUrl = `/api/news?${cacheBuster}`;
-    const tickerUrl = `/api/ticker?${cacheBuster}`;
+    const querySuffix = isManual ? `force=true&_t=${Date.now()}` : `_t=${Date.now()}`;
+    const newsUrl = `/api/news?${querySuffix}`;
+    const tickerUrl = `/api/ticker?${querySuffix}`;
     const fetchOptions: RequestInit = { cache: 'no-store' };
 
     // 1. 优先拉取与更新核心资讯数据（不被行情接口拖慢）
@@ -137,9 +137,12 @@ function TerminalApp() {
             } catch (e) {}
           }
           setLastUpdated(
+            newsRes.data.updatedAt ||
             new Date().toLocaleTimeString('zh-CN', {
+              timeZone: 'Asia/Shanghai',
               hour: '2-digit',
               minute: '2-digit',
+              hour12: false,
             })
           );
         }
@@ -183,15 +186,14 @@ function TerminalApp() {
       let parsedN = cachedNews ? JSON.parse(cachedNews) : null;
       let parsedB = cachedBriefs ? JSON.parse(cachedBriefs) : null;
 
-      // 关键防守：清除任何包含 9月9日、9月5日、9月7日、9月23日 等过往调试旧日期或9月过期种子缓存
+      // 关键防守：动态清除包含旧种子(如 9月9日 / 10月28日 / 9月旧闻)或超过 24 小时无今日新闻的本地缓存
       const hasStaleDateNews = Array.isArray(parsedN) && parsedN.some((n: any) =>
-        /9月9日|9月5日|9月7日|9月23日|9月\d{1,2}日/.test(JSON.stringify(n))
+        String(n?.id || '').includes('seed') || /9月9日|10月28日|9月\d{1,2}日/.test(String(n?.publishedAt || ''))
       );
       const hasStaleDateBriefs = Array.isArray(parsedB) && parsedB.some((b: any) =>
-        /9月9日|9月5日|9月7日|9月23日|9月\d{1,2}日/.test(JSON.stringify(b))
+        String(b?.id || '').includes('seed') || /9月9日|10月28日|9月\d{1,2}日/.test(String(b?.time || ''))
       );
       if (hasStaleDateNews || hasStaleDateBriefs) {
-        console.log('[Cache] 本地缓存检测到 9月9日 历史旧闻或过期种子，强制清除旧缓存');
         localStorage.removeItem('git_cached_news');
         localStorage.removeItem('git_cached_briefs');
         parsedN = null;
@@ -304,7 +306,7 @@ function TerminalApp() {
     const updateTickerSilently = async () => {
       lastTickerFetchTimeRef.current = Date.now();
       try {
-        const res = await fetch('/api/ticker');
+        const res = await fetch(`/api/ticker?_t=${Date.now()}`, { cache: 'no-store' });
         if (res.ok) {
           const d = await res.json();
           if (d?.success && d.data?.quotes) {

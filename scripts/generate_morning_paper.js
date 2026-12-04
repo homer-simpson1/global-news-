@@ -2,60 +2,73 @@ const fs = require('fs');
 const path = require('path');
 const { execSync } = require('child_process');
 
-async function buildNewspaper() {
+async function fetchWithRetry(url, label, attempts = 3, timeoutMs = 20000) {
+  for (let i = 1; i <= attempts; i++) {
+    try {
+      const res = await fetch(url, {
+        headers: { 'Cache-Control': 'no-cache' },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (res.ok) {
+        return await res.json();
+      }
+      console.warn(`[MorningPaper] ${label} HTTP ${res.status} (第 ${i}/${attempts} 次尝试)`);
+    } catch (e) {
+      console.warn(`[MorningPaper] ${label} 拉取失败 (第 ${i}/${attempts} 次尝试): ${e.message}`);
+    }
+    if (i < attempts) {
+      await new Promise((r) => setTimeout(r, i * 2500));
+    }
+  }
+  return null;
+}
+
+async function buildNewspaper(options = {}) {
+  const allowFallback = Boolean(options.allowFallback);
   let quotes = [];
   let news = [];
   let flashBriefs = [];
 
   const endpoints = [
     process.env.API_BASE_URL,
+    'https://global-news-8lp.pages.dev',
     'http://127.0.0.1:3000',
-    'https://global-news-8lp.pages.dev'
   ].filter(Boolean);
 
-  for (const base of endpoints) {
+  // 去重端点列表
+  const uniqueEndpoints = [...new Set(endpoints)];
+
+  for (const base of uniqueEndpoints) {
     const cacheBuster = `force=true&_t=${Date.now()}`;
 
-    // 独立拉取行情数据
+    // 独立拉取行情数据（20秒超时 + 3次重试）
     if (quotes.length === 0) {
-      try {
-        const qRes = await fetch(`${base}/api/ticker?${cacheBuster}`, {
-          headers: { 'Cache-Control': 'no-cache' },
-          signal: AbortSignal.timeout(8000)
-        });
-        if (qRes.ok) {
-          const d = await qRes.json();
-          if (d?.data?.quotes?.length) {
-            quotes = d.data.quotes;
-          }
-        }
-      } catch (e) {
-        // ticker error silent
+      const d = await fetchWithRetry(`${base}/api/ticker?${cacheBuster}`, `${base}/api/ticker`, 3, 20000);
+      if (d?.data?.quotes?.length) {
+        quotes = d.data.quotes;
       }
     }
 
-    // 独立拉取资讯与速递数据
+    // 独立拉取资讯与速递数据（20秒超时 + 3次重试）
     if (news.length === 0) {
-      try {
-        const nRes = await fetch(`${base}/api/news?${cacheBuster}`, {
-          headers: { 'Cache-Control': 'no-cache' },
-          signal: AbortSignal.timeout(8000)
-        });
-        if (nRes.ok) {
-          const d = await nRes.json();
-          if (d?.data?.news?.length) {
-            news = d.data.news;
-          }
-          if (d?.data?.flashBriefs?.length) {
-            flashBriefs = d.data.flashBriefs;
-          }
-        }
-      } catch (e) {
-        // news error silent
+      const d = await fetchWithRetry(`${base}/api/news?${cacheBuster}`, `${base}/api/news`, 3, 20000);
+      if (d?.data?.news?.length) {
+        news = d.data.news;
+      }
+      if (d?.data?.flashBriefs?.length) {
+        flashBriefs = d.data.flashBriefs;
       }
     }
 
     if (news.length > 0 && quotes.length > 0) break;
+  }
+
+  // 严禁静默用硬编码旧模板冒充当日晨报！
+  if (!allowFallback && news.length === 0 && flashBriefs.length === 0) {
+    throw new Error('LIVE_DATA_UNAVAILABLE: 连续重试后仍无法获取线上实时新闻，已熔断中止制图以防发送过期旧闻');
+  }
+  if (!allowFallback && quotes.length === 0) {
+    throw new Error('LIVE_QUOTES_UNAVAILABLE: 连续重试后仍无法获取线上实时行情，已熔断中止制图以防发送错误行情');
   }
 
   // 建立综合候选池：将顶级速递与正文资讯合并，并以发布时间权重（降序）排序，确保头条永远提取当日最新电讯！

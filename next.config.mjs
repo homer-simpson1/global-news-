@@ -56,8 +56,8 @@ const nextConfig = {
         source: '/api/:path*',
         headers: [
           {
-            key: 'Cache-Control',
-            value: 'public, max-age=30, s-maxage=60, stale-while-revalidate=300',
+            key: 'X-Content-Type-Options',
+            value: 'nosniff',
           },
         ],
       },

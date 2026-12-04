@@ -64,9 +64,9 @@ export function getFastIntelSnapshot(): {
   };
 }
 
-// 动态缓存与刷新周期：3分钟极速响应
-const CACHE_TTL_MS = 3 * 60 * 1000;
-const QUOTES_TTL_MS = 20 * 1000; // 行情 20 秒动态刷新 (实时行情，0 Token)
+// 动态缓存与刷新周期：60秒极速响应（配合 Edge KV 与前端 90 秒轮询）
+const CACHE_TTL_MS = 60 * 1000;
+const QUOTES_TTL_MS = 15 * 1000; // 行情 15 秒动态刷新 (实时行情，0 Token)
 
 interface RawLiveItem {
   id: string;
@@ -703,7 +703,7 @@ async function fetchArticleBodyContent(url: string, source: 'zaobao' | 'caixin')
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
         'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
       },
-      signal: AbortSignal.timeout(3000),
+      signal: AbortSignal.timeout(2000),
     });
     if (!res.ok) return null;
     const rawHtml = await res.text();
@@ -778,29 +778,107 @@ async function fetchArticleBodyContent(url: string, source: 'zaobao' | 'caixin')
   return null;
 }
 
-// 获取全网实时真实现场快讯 (接入中立华文雷达：联合早报 + 财新网 + 路透/彭博中国专线 + 全球宏观电讯管道)
+// 轻量 XML RSS 解析器（零第三方依赖，专为 Cloudflare Edge 毫秒级直连海外中文权威源设计）
+function parseRssXmlItems(
+  xml: string,
+  sourceLabel: string,
+  wireChannel: string,
+  idPrefix: string,
+  maxAgeHours = 48
+): RawLiveItem[] {
+  const out: RawLiveItem[] = [];
+  if (!xml) return out;
+  const itemMatches = xml.match(/<item\b[^>]*>[\s\S]*?<\/item>/gi) || [];
+  const decodeXml = (s: string): string =>
+    s
+      .replace(/^<!\[CDATA\[([\s\S]*?)\]\]>$/i, '$1')
+      .replace(/<[^>]+>/g, '')
+      .replace(/&amp;/gi, '&')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;|&apos;/gi, "'")
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  const extractTag = (block: string, tag: string): string => {
+    const m = block.match(new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)<\\/${tag}>`, 'i'));
+    return m ? decodeXml(m[1]) : '';
+  };
+
+  const nowMs = Date.now();
+  const seen = new Set<string>();
+  for (const block of itemMatches) {
+    const title = extractTag(block, 'title');
+    if (!title || title.length < 8 || seen.has(title)) continue;
+    const link = extractTag(block, 'link') || '';
+    const desc = extractTag(block, 'description');
+    const pubDateRaw = extractTag(block, 'pubDate') || extractTag(block, 'dc:date');
+    const pubMs = pubDateRaw ? Date.parse(pubDateRaw) : NaN;
+    if (isNaN(pubMs)) continue;
+    const ageHours = (nowMs - pubMs) / (1000 * 3600);
+    if (ageHours > maxAgeHours || ageHours < -6) continue;
+
+    seen.add(title);
+    const content = desc && desc.length >= 16 && !desc.startsWith(title.slice(0, 12))
+      ? `${title}\n\n${desc}`
+      : (desc && desc.length > title.length ? desc : title);
+
+    out.push({
+      id: generateIntelId(`${idPrefix}_${link || title}`),
+      wireChannel,
+      title,
+      content,
+      time: formatIntelDateTime(pubMs),
+      source: sourceLabel,
+      url: link || (sourceLabel.includes('BBC') ? 'https://www.bbc.com/zhongwen/simp' : 'https://www.ftchinese.com'),
+    });
+    if (out.length >= 18) break;
+  }
+  return out;
+}
+
+// 获取全网实时真实现场快讯 (接入中立华文雷达：联合早报 + 财新网 + BBC中文 + FT中文网 + 全球宏观/美股/科技/外汇/大宗电讯管道)
 // 严禁接入新华社、人民日报等官方综合全量流，严防内宣公关污染；严禁 A 股盘中行情流水账
 async function fetchRealTimeRawNews(): Promise<RawLiveItem[]> {
   const items: RawLiveItem[] = [];
 
-  // 全球宏观、外汇、大宗商品权威频道（彻底剔除 a-stock-channel A股快讯）
+  // 全球宏观、美股、前沿科技、外汇、大宗商品权威频道（彻底剔除 a-stock-channel A股快讯）
   const endpoints = [
     { source: '全球宏观专线', url: 'https://api-one-wscn.awtmt.com/apiv1/content/lives?channel=global-channel&limit=60' },
+    { source: '美股宏观专线', url: 'https://api-one-wscn.awtmt.com/apiv1/content/lives?channel=us-stock-channel&limit=30' },
+    { source: '前沿科技专线', url: 'https://api-one-wscn.awtmt.com/apiv1/content/lives?channel=tech-channel&limit=25' },
     { source: '国际外汇央行', url: 'https://api-one-wscn.awtmt.com/apiv1/content/lives?channel=forex-channel&limit=30' },
     { source: '大宗商品航运', url: 'https://api-one-wscn.awtmt.com/apiv1/content/lives?channel=commodity-channel&limit=30' },
   ];
 
+  // 海外 Edge 毫秒级直连中文权威 RSS（补齐战局地缘、国际宏大博弈与欧美财经一手时效）
+  const overseasRssFeeds = [
+    {
+      source: 'BBC 中文国际',
+      wireChannel: 'CH_OVERSEAS_RSS',
+      idPrefix: 'BBCZH',
+      url: 'https://feeds.bbci.co.uk/zhongwen/simp/rss.xml',
+    },
+    {
+      source: 'FT中文网 Financial Times',
+      wireChannel: 'CH_OVERSEAS_RSS',
+      idPrefix: 'FTC',
+      url: 'https://www.ftchinese.com/rss/news',
+    },
+  ];
+
   const defaultHeaders = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-    'Accept': 'application/json, text/plain, text/html, */*',
+    'Accept': 'application/json, text/plain, text/html, application/xml, */*',
   };
 
   const results = await Promise.allSettled([
     // 1. 《联合早报》中国新闻频道（中立全景覆盖中国政治、社会、突发、法治与重大民生事件，零内宣废话）
     fetch('https://www.zaobao.com.sg/realtime/china', {
       headers: defaultHeaders,
-
-      signal: AbortSignal.timeout(6000),
+      signal: AbortSignal.timeout(4500),
     })
       .then((r) => r.text())
       .then(async (html) => {
@@ -808,7 +886,7 @@ async function fetchRealTimeRawNews(): Promise<RawLiveItem[]> {
         const regex = /href="(\/(?:realtime|news)\/china\/story[^\"]+)"[^>]*>([\s\S]*?)<\/a>/g;
         let m;
         const seenZb = new Set<string>();
-        const now = new Date();
+        const nowMs = Date.now();
         while ((m = regex.exec(html)) !== null) {
           const rawTitle = m[2].replace(/<[^>]+>/g, '').trim();
           const urlPath = m[1];
@@ -820,18 +898,19 @@ async function fetchRealTimeRawNews(): Promise<RawLiveItem[]> {
               const y = parseInt(dateMatch[1], 10);
               const mo = parseInt(dateMatch[2], 10);
               const d = parseInt(dateMatch[3], 10);
-              const articleDate = new Date(y, mo - 1, d);
-              const diffDays = (now.getTime() - articleDate.getTime()) / (1000 * 3600 * 24);
+              const articleUtcMs = Date.UTC(y, mo - 1, d, 0, 0) - 8 * 3600 * 1000;
+              const diffDays = (nowMs - articleUtcMs) / (1000 * 3600 * 24);
               // 严格时效门禁：超过 72 小时（3天）的旧闻直接丢弃，严禁混入实时流！
               if (diffDays > 3 || diffDays < -1) {
                 continue;
               }
-              const sliceAfter = html.slice(m.index, m.index + 400);
-              const timeMatch = sliceAfter.match(/(\d{1,2}:\d{2})/);
+              const sliceAfter = html.slice(m.index, m.index + 500);
+              const timeMatch = sliceAfter.match(/\b([01]?\d|2[0-3]):([0-5]\d)\b/);
               if (timeMatch) {
-                timeStr = `${mo}月${d}日 ${timeMatch[1]}`;
+                timeStr = `${mo}月${d}日 ${timeMatch[1].padStart(2, '0')}:${timeMatch[2]}`;
               } else {
-                timeStr = `${mo}月${d}日 08:30`;
+                // 未抓到具体时分时记为当日 00:01（避免伪造 08:30 虚高时效排名）
+                timeStr = `${mo}月${d}日 00:01`;
               }
             } else {
               continue;
@@ -850,8 +929,8 @@ async function fetchRealTimeRawNews(): Promise<RawLiveItem[]> {
           }
         }
 
-        // 二级深度爬取：为前18篇精选早报新闻抓取真实正文段落（杜绝第9篇之后只有标题无正文）
-        const topZb = zbList.slice(0, 4);
+        // 二级深度爬取：仅抓取前 2 篇早报正文并设 2s 硬超时，避免拖慢接口响应
+        const topZb = zbList.slice(0, 2);
         await Promise.allSettled(
           topZb.map(async (item) => {
             const body = await fetchArticleBodyContent(item.url, 'zaobao');
@@ -868,8 +947,7 @@ async function fetchRealTimeRawNews(): Promise<RawLiveItem[]> {
     // 2. 《财新网》金融频道（调查报道、法治监管、专抓重特大责任事故、金融反腐与违规暴雷）
     fetch('https://finance.caixin.com/', {
       headers: defaultHeaders,
-
-      signal: AbortSignal.timeout(6000),
+      signal: AbortSignal.timeout(4500),
     })
       .then((r) => r.text())
       .then(async (html) => {
@@ -878,7 +956,7 @@ async function fetchRealTimeRawNews(): Promise<RawLiveItem[]> {
         const regex = /<a[^>]+href="([^"]*caixin\.com\/(\d{4})-(\d{2})-(\d{2})\/(\d+)\.html)"[^>]*>([\s\S]*?)<\/a>/g;
         let m;
         const seenCx = new Set<string>();
-        const now = new Date();
+        const nowMs = Date.now();
         while ((m = regex.exec(html)) !== null) {
           const fullUrl = m[1].startsWith('http') ? m[1] : `https:${m[1]}`;
           const y = parseInt(m[2], 10);
@@ -888,8 +966,8 @@ async function fetchRealTimeRawNews(): Promise<RawLiveItem[]> {
           if (rawTitle.length < 8 || seenCx.has(rawTitle)) continue;
 
           // 严格时效门禁：超过 72 小时（3天）的历史归档严禁作为新新闻抓入！
-          const articleDate = new Date(y, mo - 1, d);
-          const diffDays = (now.getTime() - articleDate.getTime()) / (1000 * 3600 * 24);
+          const articleUtcMs = Date.UTC(y, mo - 1, d, 0, 0) - 8 * 3600 * 1000;
+          const diffDays = (nowMs - articleUtcMs) / (1000 * 3600 * 24);
           if (diffDays > 3 || diffDays < -1) {
             continue;
           }
@@ -899,7 +977,7 @@ async function fetchRealTimeRawNews(): Promise<RawLiveItem[]> {
           // 从 HTML 后续片段中尝试提取真实发布时间（如 <span>2026年09月20日 19:07</span>）及列表页内联摘要 <p>
           const sliceAfter = html.slice(m.index, m.index + 650);
           const timeMatch = sliceAfter.match(/(?:(\d{4})年)?(\d{1,2})月(\d{1,2})日\s*(\d{1,2}:\d{2})/);
-          let timeStr = `${mo}月${d}日 09:00`;
+          let timeStr = `${mo}月${d}日 00:01`;
           if (timeMatch) {
             timeStr = `${parseInt(timeMatch[2], 10)}月${parseInt(timeMatch[3], 10)}日 ${timeMatch[4]}`;
           }
@@ -919,7 +997,6 @@ async function fetchRealTimeRawNews(): Promise<RawLiveItem[]> {
           });
         }
 
-        // 二级深度爬取：为前18篇财新金融深度调查抓取真实正文段落，并保留列表页核心数据提要
         const topCx = cxList.slice(0, 2);
         await Promise.allSettled(
           topCx.map(async (item) => {
@@ -942,8 +1019,7 @@ async function fetchRealTimeRawNews(): Promise<RawLiveItem[]> {
     // 3. 《财新网》公司与产业频道（抓企业停产、违约逾期、供应链断裂、实业风险）
     fetch('https://companies.caixin.com/', {
       headers: defaultHeaders,
-
-      signal: AbortSignal.timeout(6000),
+      signal: AbortSignal.timeout(4500),
     })
       .then((r) => r.text())
       .then(async (html) => {
@@ -951,7 +1027,7 @@ async function fetchRealTimeRawNews(): Promise<RawLiveItem[]> {
         const regex = /<a[^>]+href="([^"]*caixin\.com\/(\d{4})-(\d{2})-(\d{2})\/(\d+)\.html)"[^>]*>([\s\S]*?)<\/a>/g;
         let m;
         const seenCx = new Set<string>();
-        const now = new Date();
+        const nowMs = Date.now();
         while ((m = regex.exec(html)) !== null) {
           const fullUrl = m[1].startsWith('http') ? m[1] : `https:${m[1]}`;
           const y = parseInt(m[2], 10);
@@ -961,18 +1037,17 @@ async function fetchRealTimeRawNews(): Promise<RawLiveItem[]> {
           if (rawTitle.length < 8 || seenCx.has(rawTitle)) continue;
 
           // 严格时效门禁：超过 72 小时（3天）的历史归档严禁作为新新闻抓入！
-          const articleDate = new Date(y, mo - 1, d);
-          const diffDays = (now.getTime() - articleDate.getTime()) / (1000 * 3600 * 24);
+          const articleUtcMs = Date.UTC(y, mo - 1, d, 0, 0) - 8 * 3600 * 1000;
+          const diffDays = (nowMs - articleUtcMs) / (1000 * 3600 * 24);
           if (diffDays > 3 || diffDays < -1) {
             continue;
           }
 
           seenCx.add(rawTitle);
 
-          // 从 HTML 后续片段中尝试提取真实发布时间及列表页内联摘要 <p>
           const sliceAfter = html.slice(m.index, m.index + 650);
           const timeMatch = sliceAfter.match(/(?:(\d{4})年)?(\d{1,2})月(\d{1,2})日\s*(\d{1,2}:\d{2})/);
-          let timeStr = `${mo}月${d}日 09:00`;
+          let timeStr = `${mo}月${d}日 00:01`;
           if (timeMatch) {
             timeStr = `${parseInt(timeMatch[2], 10)}月${parseInt(timeMatch[3], 10)}日 ${timeMatch[4]}`;
           }
@@ -992,8 +1067,7 @@ async function fetchRealTimeRawNews(): Promise<RawLiveItem[]> {
           });
         }
 
-        // 二级深度爬取：为前18篇财新公司调查抓取真实正文段落，并保留列表页核心数据提要
-        const topCx = cxList.slice(0, 2);
+        const topCx = cxList.slice(0, 1);
         await Promise.allSettled(
           topCx.map(async (item) => {
             const existingSummary = item.content.length > item.title.length ? item.content.slice(item.title.length).trim() : '';
@@ -1012,9 +1086,20 @@ async function fetchRealTimeRawNews(): Promise<RawLiveItem[]> {
       })
       .catch((err) => ({ source: '财新网公司频道', data: null, error: String(err?.message || err) })),
 
-    // 4. 全球宏观、外汇、大宗商品电讯
+    // 4. 海外中文权威 RSS（BBC 中文 + FT中文网，Cloudflare 海外 Edge 直连超稳，补强战局与国际宏观）
+    ...overseasRssFeeds.map((feed) =>
+      fetch(feed.url, { headers: defaultHeaders, signal: AbortSignal.timeout(4500) })
+        .then((r) => (r.ok ? r.text() : ''))
+        .then((xml) => ({
+          source: feed.source,
+          data: parseRssXmlItems(xml, feed.source, feed.wireChannel, feed.idPrefix, 48),
+        }))
+        .catch((err) => ({ source: feed.source, data: null, error: String(err?.message || err) }))
+    ),
+
+    // 5. 全球宏观、美股、前沿科技、外汇、大宗商品电讯
     ...endpoints.map((ep) =>
-      fetch(ep.url, { headers: defaultHeaders, signal: AbortSignal.timeout(6000) })
+      fetch(ep.url, { headers: defaultHeaders, signal: AbortSignal.timeout(4500) })
         .then((r) => r.json())
         .then((d) => ({ source: ep.source, data: d }))
         .catch((err) => ({ source: ep.source, data: null, error: String(err?.message || err) }))
@@ -3877,138 +3962,136 @@ export async function fetchAggregatedNews(forceRefresh = false): Promise<NewsIte
     return cachedNews;
   }
 
-  // 实时优先：冷启动直接拉取实时全网电讯，仅当上游网络全部异常时回退至种子库
+  // Singleflight 并发合并：高并发或同一请求内重复调用直接复用在途 Promise，杜绝重复爬源
+  if (inFlightFetch) {
+    return inFlightFetch;
+  }
 
-  try {
-    const rawItems = await fetchRealTimeRawNews();
-    if (rawItems.length === 0) {
-      if (cachedNews && cachedNews.length > 0) return cachedNews;
-      cachedNews = SEED_NEWS_ITEMS;
-      cachedFlash = SEED_FLASH_BRIEFS;
-      lastFetchTime = now;
-      return cachedNews;
-    }
-
-    const categorizedCandidates: Record<TrackId, NewsItem[]> = {
-      us_macro: [],
-      apac_tech: [],
-      commodities_shipping: [],
-      war_conflict: [],
-      china_domestic: [],
-      china_policy: [],
-      china_macro: [],
-      global_cognition: [],
-    };
-
-    for (const raw of rawItems) {
-      // 每次循环强制完全初始化，严禁复用上一个循环周期的对象或使用上一个有效值作为兜底！
-      let processed: NewsItem | null = null;
-      try {
-        processed = processSingleItemIsolated(raw, rawItems);
-      } catch (err) {
-        console.error(`[SINGLE ITEM PIPELINE ERROR] 处理异常，丢弃整条记录: "${raw?.title}"`, err);
-        processed = null;
+  inFlightFetch = (async (): Promise<NewsItem[]> => {
+    try {
+      const rawItems = await fetchRealTimeRawNews();
+      if (rawItems.length === 0) {
+        if (cachedNews && cachedNews.length > 0) return cachedNews;
+        cachedNews = SEED_NEWS_ITEMS;
+        cachedFlash = SEED_FLASH_BRIEFS;
+        lastFetchTime = now;
+        return cachedNews;
       }
-      if (!processed) {
-        continue; // 宁可丢弃整条记录重试/跳过，绝不能让脏数据混搭入库！
+
+      const categorizedCandidates: Record<TrackId, NewsItem[]> = {
+        us_macro: [],
+        apac_tech: [],
+        commodities_shipping: [],
+        war_conflict: [],
+        china_domestic: [],
+        china_policy: [],
+        china_macro: [],
+        global_cognition: [],
+      };
+
+      for (const raw of rawItems) {
+        let processed: NewsItem | null = null;
+        try {
+          processed = processSingleItemIsolated(raw, rawItems);
+        } catch (err) {
+          console.error(`[SINGLE ITEM PIPELINE ERROR] 处理异常，丢弃整条记录: "${raw?.title}"`, err);
+          processed = null;
+        }
+        if (!processed) {
+          continue;
+        }
+        categorizedCandidates[processed.track].push(processed);
       }
-      categorizedCandidates[processed.track].push(processed);
-    }
 
-    const categorized: Record<TrackId, NewsItem[]> = {
-      us_macro: [],
-      apac_tech: [],
-      commodities_shipping: [],
-      war_conflict: [],
-      china_domestic: [],
-      china_policy: [],
-      china_macro: [],
-      global_cognition: [],
-    };
+      const categorized: Record<TrackId, NewsItem[]> = {
+        us_macro: [],
+        apac_tech: [],
+        commodities_shipping: [],
+        war_conflict: [],
+        china_domestic: [],
+        china_policy: [],
+        china_macro: [],
+        global_cognition: [],
+      };
 
-    // 智能排序与筛选：严格保证一级重大外溢情报与严肃中立深度调查优先入选卡片
-    for (const trk of Object.keys(categorizedCandidates) as TrackId[]) {
-      const list = categorizedCandidates[trk];
-      list.sort((a, b) => {
-        const aHours = getTimeDiffHours(a.publishedAt);
-        const bHours = getTimeDiffHours(b.publishedAt);
+      // 智能排序与筛选：强时效衰减模型优先保障最新突发登顶，严防陈年长文旧闻霸榜
+      for (const trk of Object.keys(categorizedCandidates) as TrackId[]) {
+        const list = categorizedCandidates[trk];
+        list.sort((a, b) => {
+          const aHours = Math.max(0, getTimeDiffHours(a.publishedAt));
+          const bHours = Math.max(0, getTimeDiffHours(b.publishedAt));
 
-        // 超过 48 小时的旧闻剥离重大外溢置顶特权，严防陈年旧闻僵尸霸榜
-        const aSpill = (a.spilloverCriterion && aHours <= 48) ? 80 : 0;
-        const bSpill = (b.spilloverCriterion && bHours <= 48) ? 80 : 0;
-        const aImpact = a.impactLevel === 1 ? 40 : 0;
-        const bImpact = b.impactLevel === 1 ? 40 : 0;
+          // 超过 48 小时的旧闻剥离重大外溢置顶特权；18 小时内新突发获完整外溢加权
+          const aSpill = (a.spilloverCriterion && aHours <= 18) ? 55 : ((a.spilloverCriterion && aHours <= 48) ? 20 : 0);
+          const bSpill = (b.spilloverCriterion && bHours <= 18) ? 55 : ((b.spilloverCriterion && bHours <= 48) ? 20 : 0);
+          const aImpact = (a.impactLevel === 1 && aHours <= 18) ? 35 : (a.impactLevel === 1 ? 10 : 0);
+          const bImpact = (b.impactLevel === 1 && bHours <= 18) ? 35 : (b.impactLevel === 1 ? 10 : 0);
 
-        // 时效性梯级赋分：24小时内 +50，48小时内 +25，超过48小时 0
-        const aRecency = aHours <= 24 ? 50 : (aHours <= 48 ? 25 : 0);
-        const bRecency = bHours <= 24 ? 50 : (bHours <= 48 ? 25 : 0);
+          // 精细时效性梯级衰减：1h内 +120，3h内 +90，6h内 +60，12h内 +35，24h内 +15，48h内 +5，超48h 0
+          const calcRecency = (h: number) =>
+            h <= 1 ? 120 : h <= 3 ? 90 : h <= 6 ? 60 : h <= 12 ? 35 : h <= 24 ? 15 : h <= 48 ? 5 : 0;
+          const aRecency = calcRecency(aHours);
+          const bRecency = calcRecency(bHours);
 
-        let aSourceBonus = 0;
-        let bSourceBonus = 0;
-        if (trk === 'china_domestic' || trk === 'china_policy') {
-          if (a.source.includes('联合早报') || a.source.includes('财新网')) aSourceBonus = 20;
-          if (b.source.includes('联合早报') || b.source.includes('财新网')) bSourceBonus = 20;
-        }
+          let aSourceBonus = 0;
+          let bSourceBonus = 0;
+          if (trk === 'china_domestic' || trk === 'china_policy') {
+            if (aHours <= 24 && (a.source.includes('联合早报') || a.source.includes('财新网') || a.source.includes('FT中文网'))) aSourceBonus = 12;
+            if (bHours <= 24 && (b.source.includes('联合早报') || b.source.includes('财新网') || b.source.includes('FT中文网'))) bSourceBonus = 12;
+          }
 
-        // 正文实质丰富度加分：优先推选具备多句详实正文的深度报道，压降仅有单行标题的空壳快讯
-        const aSubstance = a.content && a.content.length > a.title.length + 35 ? 65 : 0;
-        const bSubstance = b.content && b.content.length > b.title.length + 35 ? 65 : 0;
+          // 正文实质丰富度次级加分（仅限 18 小时内新文章，避免前天长文压过刚刚发生的突发快讯）
+          const aSubstance = (aHours <= 18 && a.content && a.content.length > a.title.length + 35) ? 18 : 0;
+          const bSubstance = (bHours <= 18 && b.content && b.content.length > b.title.length + 35) ? 18 : 0;
 
-        const scoreA = aSpill + aImpact + aRecency + aSourceBonus + aSubstance;
-        const scoreB = bSpill + bImpact + bRecency + bSourceBonus + bSubstance;
+          const scoreA = aSpill + aImpact + aRecency + aSourceBonus + aSubstance;
+          const scoreB = bSpill + bImpact + bRecency + bSourceBonus + bSubstance;
 
-        if (scoreB !== scoreA) {
-          return scoreB - scoreA;
-        }
-        return aHours - bHours;
-      });
-      categorized[trk] = list.slice(0, 8);
-    }
-
-    // 确保重大边境地质灾害与外溢治理（如吉隆口岸）始终置顶在 domestic 赛道，并携带持续追踪档案
-    const jilongItem = SEED_NEWS_ITEMS.find((n) => n.id === 'GID-JILONG-PORT-DISASTER');
-    if (jilongItem) {
-      jilongItem.isOngoingDisaster = true;
-      jilongItem.disasterTracker = GYIRONG_PORT_DISASTER_TRACKER;
-      if (!categorized.china_domestic.some((e) => e.title.includes('吉隆口岸'))) {
-        categorized.china_domestic.unshift(jilongItem);
-        if (categorized.china_domestic.length > 8) categorized.china_domestic.pop();
-      } else {
-        const liveMatch = categorized.china_domestic.find((e) => e.title.includes('吉隆口岸'));
-        if (liveMatch) {
-          liveMatch.isOngoingDisaster = true;
-          liveMatch.disasterTracker = GYIRONG_PORT_DISASTER_TRACKER;
-        }
+          if (scoreB !== scoreA) {
+            return scoreB - scoreA;
+          }
+          return aHours - bHours;
+        });
+        categorized[trk] = list.slice(0, 8);
       }
-    }
 
-    // 严禁陈年旧闻僵尸复活：实时网络在线模式下，绝对禁止把 2024 年历史静态种子强塞进实时信息流
+      // 仅当实时新闻中实际出现吉隆口岸进展时挂载持续追踪档案（不再永久硬塞 4 个月前的过期灾害种子）
+      const liveJilong = categorized.china_domestic.find((e) => e.title.includes('吉隆口岸'));
+      if (liveJilong) {
+        liveJilong.isOngoingDisaster = true;
+        liveJilong.disasterTracker = GYIRONG_PORT_DISASTER_TRACKER;
+      }
 
-    // 聚合各大不同领域的顶级快讯，确保重点卡片分属不同赛道
-    const targetTracks: TrackId[] = ['us_macro', 'apac_tech', 'commodities_shipping', 'war_conflict', 'china_domestic', 'china_macro', 'global_cognition'];
-    const trackTagMap: Record<TrackId, string> = {
-      us_macro: '美股宏观',
-      apac_tech: '算力与模型',
-      commodities_shipping: '大宗航运',
-      war_conflict: '战局防务',
-      china_domestic: '国内要闻',
-      china_policy: '涉华博弈',
-      china_macro: '中国宏观',
-      global_cognition: '全球战略',
-    };
+      // 聚合各大不同领域的顶级快讯，确保重点卡片分属不同赛道且严格优先 18 小时内最新电讯
+      const targetTracks: TrackId[] = ['us_macro', 'apac_tech', 'commodities_shipping', 'war_conflict', 'china_domestic', 'china_macro', 'global_cognition'];
+      const trackTagMap: Record<TrackId, string> = {
+        us_macro: '美股宏观',
+        apac_tech: '算力与模型',
+        commodities_shipping: '大宗航运',
+        war_conflict: '战局防务',
+        china_domestic: '国内要闻',
+        china_policy: '涉华博弈',
+        china_macro: '中国宏观',
+        global_cognition: '全球战略',
+      };
 
-    const flashList: FlashBrief[] = [];
-    const usedNewsIds: string[] = [];
-    const usedNewsTitles: string[] = [];
+      const flashList: FlashBrief[] = [];
+      const usedNewsIds: string[] = [];
+      const usedNewsTitles: string[] = [];
 
-    for (const trk of targetTracks) {
-      // 绝不将特大突发灾害项目选入顶部速递（特大灾害在顶部有专门看板，在正文必须常驻完整演进档案）
-      const candidate = categorized[trk].find((c) => !c.isOngoingDisaster && !c.disasterTracker && c.id !== 'GID-JILONG-PORT-DISASTER') || categorized[trk][0];
-      if (candidate && !candidate.isOngoingDisaster && !candidate.disasterTracker && candidate.id !== 'GID-JILONG-PORT-DISASTER') {
-        usedNewsIds.push(candidate.id);
-        const cleanT = candidate.title.replace(/^[【\[][^】\]]+[】\]]\s*/, '').trim().toLowerCase();
-        usedNewsTitles.push(cleanT);
-        const candidateProfile = candidate.companyProfile || getCompanyProfileForNews(candidate.title, candidate.summaryParagraph);
+      for (const trk of targetTracks) {
+        const freshCandidate = categorized[trk].find(
+          (c) => !c.isOngoingDisaster && !c.disasterTracker && c.id !== 'GID-JILONG-PORT-DISASTER' && getTimeDiffHours(c.publishedAt) <= 18
+        );
+        const candidate =
+          freshCandidate ||
+          categorized[trk].find((c) => !c.isOngoingDisaster && !c.disasterTracker && c.id !== 'GID-JILONG-PORT-DISASTER') ||
+          categorized[trk][0];
+        if (candidate && !candidate.isOngoingDisaster && !candidate.disasterTracker && candidate.id !== 'GID-JILONG-PORT-DISASTER') {
+          usedNewsIds.push(candidate.id);
+          const cleanT = candidate.title.replace(/^[【\[][^】\]]+[】\]]\s*/, '').trim().toLowerCase();
+          usedNewsTitles.push(cleanT);
+          const candidateProfile = candidate.companyProfile || getCompanyProfileForNews(candidate.title, candidate.summaryParagraph);
           flashList.push({
             id: `flash-${candidate.id}`,
             tag: trackTagMap[trk] || '宏观要闻',
@@ -4036,10 +4119,11 @@ export async function fetchAggregatedNews(forceRefresh = false): Promise<NewsIte
             isUnilateralClaim: candidate.isUnilateralClaim,
           });
         } else {
-          // 从当前所有抓取的实时候选池中挑选尚未使用的最新实时快讯，严禁回退到历史死种子！
-          const fallbackCandidate = Object.values(categorizedCandidates)
+          const allUnused = Object.values(categorizedCandidates)
             .flat()
-            .find((c) => !usedNewsIds.includes(c.id) && !c.isOngoingDisaster && !c.disasterTracker && c.id !== 'GID-JILONG-PORT-DISASTER');
+            .filter((c) => !usedNewsIds.includes(c.id) && !c.isOngoingDisaster && !c.disasterTracker && c.id !== 'GID-JILONG-PORT-DISASTER')
+            .sort((a, b) => getTimeDiffHours(a.publishedAt) - getTimeDiffHours(b.publishedAt));
+          const fallbackCandidate = allUnused[0];
           if (fallbackCandidate) {
             usedNewsIds.push(fallbackCandidate.id);
             const cleanT = fallbackCandidate.title.replace(/^[【\[][^】\]]+[】\]]\s*/, '').trim().toLowerCase();
@@ -4076,7 +4160,6 @@ export async function fetchAggregatedNews(forceRefresh = false): Promise<NewsIte
       }
 
       // 核心物理去重：凡是被推送到“今日决策速递”的新闻，从下方各专区板块中彻底剔除，避免重复呈现！
-      // 注意：特大灾害全生命周期持续追踪档案（如吉隆口岸）永久豁免剔除，必须长驻在正文板块中！
       for (const trk of Object.keys(categorized) as TrackId[]) {
         categorized[trk] = categorized[trk].filter((item) => {
           if (item.isOngoingDisaster || item.disasterTracker || item.id === 'GID-JILONG-PORT-DISASTER') {
@@ -4094,7 +4177,7 @@ export async function fetchAggregatedNews(forceRefresh = false): Promise<NewsIte
           return true;
         });
 
-        // 如果剔除后该赛道内容少于 4 条，从候选池与深度优质备用库中补充非重复条目，确保各专区保持 3~5 篇核心深度追踪
+        // 如果剔除后该赛道内容少于 4 条，从同赛道候选池补充非重复条目
         if (categorized[trk].length < 4) {
           const candidates = categorizedCandidates[trk] || [];
           for (const c of candidates) {
@@ -4114,16 +4197,15 @@ export async function fetchAggregatedNews(forceRefresh = false): Promise<NewsIte
           }
 
           if (categorized[trk].length < 3) {
-            // 严禁塞入旧种子！若个别专区剔除后较少，优先从其他赛道未使用的实时候选池中进行跨界借调（严禁借调已入选其他专区的主力卡片）
+            // 严格收紧跨赛道借调门禁，杜绝国内创企诉讼进美股宏观、台股开盘进对华举措等张冠李戴
             const otherCandidates = Object.values(categorizedCandidates)
               .flat()
               .filter((c) => {
                 if (usedNewsIds.includes(c.id) || Object.values(categorized).some((arr) => arr.some((e) => e.id === c.id))) return false;
                 if (trk === 'global_cognition' && /(?:SHIBOR|国开行|进出口行|农发行|地方债|专项债|中间价报)/i.test(c.title)) return false;
                 const fullText = (c.title + ' ' + (c.content || '') + ' ' + (c.summaryParagraph || '')).toLowerCase();
-                // 物理跨赛道隔离门禁：借调给 us_macro 时，绝对禁止借调中国国内/A股券商/国内硬科技/涉华及地缘战局条目！
                 if (trk === 'us_macro') {
-                  if (/券商|证券|中信证券|中金公司|招商证券|广发证券|国泰君安|海通证券|申万宏源|银河证券|华泰证券|东兴证券|方正证券|浙商证券|光大证券|国信证券|兴业证券|中银证券|中加基金|证监会|中基协|上交所|深交所|北交所|公募|私募|两市|沪深|a股|港股|恒生|南向资金|北向资金|中概股|中国|中方|北京|外交部|商务部|国资委/.test(fullText)) {
+                  if (/券商|证券|中信证券|中金公司|招商证券|广发证券|国泰君安|海通证券|申万宏源|银河证券|华泰证券|东兴证券|方正证券|浙商证券|光大证券|国信证券|兴业证券|中银证券|中加基金|证监会|中基协|上交所|深交所|北交所|公募|私募|两市|沪深|a股|港股|恒生|南向资金|北向资金|中概股|中国|中方|北京|外交部|商务部|国资委|阶跃星辰|智谱|月之暗面|minimax|回购.*期权|离职员工/.test(fullText)) {
                     return false;
                   }
                   if (/伊朗|以色列|哈马斯|真主党|加沙|乌克兰|俄军|乌军|也门|卡塔尔|霍尔木兹/.test(fullText)) {
@@ -4136,7 +4218,6 @@ export async function fetchAggregatedNews(forceRefresh = false): Promise<NewsIte
                     return false;
                   }
                 }
-                // 借调给国内/中国宏观赛道时，严禁借调外国实体
                 if (trk === 'china_domestic' || trk === 'china_macro') {
                   if (FOREIGN_ENTITIES.GLOBAL_FOREIGN.test(c.title) && !/涉华|对华|中美/.test(c.title)) {
                     return false;
@@ -4148,7 +4229,10 @@ export async function fetchAggregatedNews(forceRefresh = false): Promise<NewsIte
                   }
                 }
                 if (trk === 'china_policy') {
-                  if (!/对华|涉华|中美|中欧|中日|关税|制裁|出口管制|商务部|外交部|台湾|两岸|国台办/.test(c.title)) {
+                  if (/证交所|加权股价指数|盘初|开盘|收涨|收跌/.test(c.title)) {
+                    return false;
+                  }
+                  if (!/对华|涉华|中美|中欧|中日|关税|制裁|出口管制|商务部|外交部|反倾销|禁中国/.test(c.title)) {
                     return false;
                   }
                 }
@@ -4187,58 +4271,69 @@ export async function fetchAggregatedNews(forceRefresh = false): Promise<NewsIte
         }
       }
 
-    // 确保吉隆口岸特大灾害持续追踪卡片始终置顶在 domestic 赛道首位
-    if (jilongItem && !categorized.china_domestic.some((e) => e.id === jilongItem.id)) {
-      categorized.china_domestic.unshift(jilongItem);
-    }
+      const rawAllNews: NewsItem[] = [
+        ...categorized.us_macro,
+        ...categorized.apac_tech,
+        ...categorized.commodities_shipping,
+        ...categorized.war_conflict,
+        ...categorized.china_domestic,
+        ...categorized.china_policy,
+        ...categorized.china_macro,
+        ...categorized.global_cognition,
+      ];
 
-    const rawAllNews: NewsItem[] = [
-      ...categorized.us_macro,
-      ...categorized.apac_tech,
-      ...categorized.commodities_shipping,
-      ...categorized.war_conflict,
-      ...categorized.china_domestic,
-      ...categorized.china_policy,
-      ...categorized.china_macro,
-      ...categorized.global_cognition,
-    ];
+      // 全局标题指纹去重
+      const globalSeenSignatures = new Set<string>();
+      const deduplicatedAllNews: NewsItem[] = [];
 
-    // 全局标题指纹去重（杜绝跨赛道借调后再纠偏导致的完全重复卡片）
-    const globalSeenSignatures = new Set<string>();
-    const deduplicatedAllNews: NewsItem[] = [];
-
-    for (const item of rawAllNews) {
-      // 特大灾害长期追踪常驻卡片豁免
-      if (item.id === 'GID-JILONG-PORT-DISASTER' || item.isOngoingDisaster) {
+      for (const item of rawAllNews) {
+        if (item.id === 'GID-JILONG-PORT-DISASTER' || item.isOngoingDisaster) {
+          deduplicatedAllNews.push(item);
+          continue;
+        }
+        const sig = item.title.replace(/^[【\[][^】\]]+[】\]]\s*/, '').replace(/[^\u4e00-\u9fa5a-zA-Z0-9]/g, '').slice(0, 14);
+        if (globalSeenSignatures.has(sig) || globalSeenSignatures.has(item.id)) {
+          continue;
+        }
+        globalSeenSignatures.add(sig);
+        globalSeenSignatures.add(item.id);
         deduplicatedAllNews.push(item);
-        continue;
       }
-      // 提取前 14 个核心字符作为去重指纹
-      const sig = item.title.replace(/^[【\[][^】\]]+[】\]]\s*/, '').replace(/[^\u4e00-\u9fa5a-zA-Z0-9]/g, '').slice(0, 14);
-      if (globalSeenSignatures.has(sig) || globalSeenSignatures.has(item.id)) {
-        continue; // 物理丢弃重复条目
-      }
-      globalSeenSignatures.add(sig);
-      globalSeenSignatures.add(item.id);
-      deduplicatedAllNews.push(item);
-    }
 
-    // 全站数据出库前执行 100% 自动纠偏流水线
-    const { news: healedNews, flashBriefs: healedFlash } = autoCorrectAllNews(deduplicatedAllNews, flashList);
-    cachedNews = healedNews;
-    cachedFlash = healedFlash;
-    lastFetchTime = now;
-
-    return cachedNews;
-  } catch (err) {
-    console.error('实时聚合抓取失败:', err);
-    if (!cachedNews || cachedNews.length === 0) {
-      const { news: healedNews, flashBriefs: healedFlash } = autoCorrectAllNews(SEED_NEWS_ITEMS, SEED_FLASH_BRIEFS);
+      // 全站数据出库前执行 100% 自动纠偏流水线
+      const { news: healedNews, flashBriefs: healedFlash } = autoCorrectAllNews(deduplicatedAllNews, flashList);
       cachedNews = healedNews;
       cachedFlash = healedFlash;
+      lastFetchTime = Date.now();
+
+      return cachedNews;
+    } catch (err) {
+      console.error('实时聚合抓取失败:', err);
+      if (!cachedNews || cachedNews.length === 0) {
+        const { news: healedNews, flashBriefs: healedFlash } = autoCorrectAllNews(SEED_NEWS_ITEMS, SEED_FLASH_BRIEFS);
+        cachedNews = healedNews;
+        cachedFlash = healedFlash;
+      }
+      return cachedNews;
+    } finally {
+      inFlightFetch = null;
     }
-    return cachedNews;
-  }
+  })();
+
+  return inFlightFetch;
+}
+
+// 统一单次入口：同时返回新闻与速递，彻底杜绝 API 层连续两次触发全网抓取
+export async function fetchAggregatedNewsAndFlash(forceRefresh = false): Promise<{
+  news: NewsItem[];
+  flashBriefs: FlashBrief[];
+}> {
+  const news = await fetchAggregatedNews(forceRefresh);
+  const rawFlash = cachedFlash && cachedFlash.length > 0 ? cachedFlash : SEED_FLASH_BRIEFS;
+  return {
+    news,
+    flashBriefs: rawFlash.map(autoCorrectFlashBrief),
+  };
 }
 
 export async function getMarketQuotes(): Promise<MarketQuote[]> {
@@ -4252,7 +4347,8 @@ export async function getMarketQuotes(): Promise<MarketQuote[]> {
 }
 
 export async function getFlashBriefs(forceRefresh = false): Promise<FlashBrief[]> {
-  if (forceRefresh || !cachedFlash || cachedFlash.length === 0) {
+  const isRecentlyRefreshed = cachedFlash && cachedFlash.length > 0 && Date.now() - lastFetchTime < 5000;
+  if ((!isRecentlyRefreshed && forceRefresh) || !cachedFlash || cachedFlash.length === 0) {
     await fetchAggregatedNews(forceRefresh);
   }
   const rawFlash = cachedFlash && cachedFlash.length > 0 ? cachedFlash : SEED_FLASH_BRIEFS;

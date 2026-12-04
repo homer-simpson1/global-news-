@@ -60,19 +60,19 @@ export const TRACK_METADATA: Record<string, TrackMetadata> = {
 };
 
 export const SEED_MARKET_QUOTES: MarketQuote[] = [
-  { symbol: '标普500', name: '美股标普500', price: '7,718.60', change: '-0.38%', isUp: false, category: 'US' },
-  { symbol: '纳斯达克100', name: '纳斯达克100指数', price: '29,544.15', change: '+0.21%', isUp: true, category: 'US' },
-  { symbol: '纳斯达克综合', name: '纳斯达克综合指数', price: '26,506.99', change: '-0.29%', isUp: false, category: 'US' },
-  { symbol: '费城半导体', name: '费城半导体指数', price: '11,735.26', change: '+3.37%', isUp: true, category: 'US' },
-  { symbol: '道琼斯', name: '道琼斯工业指数', price: '53,414.25', change: '-0.51%', isUp: false, category: 'US' },
-  { symbol: '美债10年期', name: '美国10年期国债收益率', price: '4.9483%', change: '-0.37%', isUp: false, category: 'BOND_FX' },
-  { symbol: '日经225', name: '日本日经225指数', price: '65,269.33', change: '-1.70%', isUp: false, category: 'ASIA' },
-  { symbol: '恒生指数', name: '香港恒生指数', price: '25,413.12', change: '-0.93%', isUp: false, category: 'ASIA' },
-  { symbol: 'WTI美油', name: 'WTI原油连续', price: '$101.31/桶', change: '-1.14%', isUp: false, category: 'BOND_FX' },
-  { symbol: '布伦特原油', name: '布伦特原油连续', price: '$105.52/桶', change: '-1.80%', isUp: false, category: 'BOND_FX' },
-  { symbol: '国际黄金', name: 'COMEX期金', price: '$4,450.80/盎司', change: '-0.49%', isUp: false, category: 'BOND_FX' },
-  { symbol: '美元兑日元', name: '美元 / 日元', price: '154.23', change: '-0.08%', isUp: false, category: 'BOND_FX' },
-  { symbol: '离岸人民币', name: '美元 / 离岸人民币', price: '7.2365', change: '-0.04%', isUp: false, category: 'BOND_FX' },
+  { symbol: '标普500', name: '美股标普500', price: '7,405.98', change: '+0.06%', isUp: true, category: 'US' },
+  { symbol: '纳斯达克100', name: '纳斯达克100指数', price: '27,610.99', change: '+0.89%', isUp: true, category: 'US' },
+  { symbol: '纳斯达克综合', name: '纳斯达克综合指数', price: '24,773.02', change: '+0.34%', isUp: true, category: 'US' },
+  { symbol: '费城半导体', name: '费城半导体指数', price: '10,002.29', change: '+3.90%', isUp: true, category: 'US' },
+  { symbol: '道琼斯', name: '道琼斯工业指数', price: '51,156.87', change: '-0.20%', isUp: false, category: 'US' },
+  { symbol: '美债10年期', name: '美国10年期国债收益率', price: '5.087%', change: '+1.1 bps', isUp: true, category: 'BOND_FX' },
+  { symbol: '日经225', name: '日本日经225指数', price: '61,820.74', change: '+0.34%', isUp: true, category: 'ASIA' },
+  { symbol: '恒生指数', name: '香港恒生指数', price: '22,552.23', change: '+0.07%', isUp: true, category: 'ASIA' },
+  { symbol: 'WTI美油', name: 'WTI原油连续', price: '$84.25/桶', change: '-0.13%', isUp: false, category: 'BOND_FX' },
+  { symbol: '布伦特原油', name: '布伦特原油连续', price: '$92.83/桶', change: '-0.12%', isUp: false, category: 'BOND_FX' },
+  { symbol: '国际黄金', name: 'COMEX期金', price: '$3,747.40/盎司', change: '-0.62%', isUp: false, category: 'BOND_FX' },
+  { symbol: '美元兑日元', name: '美元 / 日元', price: '160.92', change: '+0.03%', isUp: true, category: 'BOND_FX' },
+  { symbol: '离岸人民币', name: '美元 / 离岸人民币', price: '6.6644', change: '+0.07%', isUp: true, category: 'BOND_FX' },
 ];
 
 export const SEED_FLASH_BRIEFS: FlashBrief[] = [

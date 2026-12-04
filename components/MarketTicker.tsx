@@ -290,7 +290,7 @@ function MarketTicker({
                     </span>
                   </div>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                    新浪全球金融 ⟷ 腾讯财经 ⟷ 东方财富国际 实时比对 · 严格区分纳指100与综合指数
+                    CNBC 全球官方通道 ⟷ 东方财富国际 ⟷ 新浪全球金融 ⟷ 腾讯财经 异构实时比对
                   </p>
                 </div>
               </div>
@@ -351,7 +351,7 @@ function MarketTicker({
                     独立权威核验通道
                   </div>
                   <div className="text-xl font-black text-slate-900 dark:text-white">
-                    3 大通道
+                    {verificationSummary?.channels?.length || 4} 大通道
                   </div>
                 </div>
 
@@ -373,9 +373,9 @@ function MarketTicker({
                 </div>
                 <ul className="list-disc list-inside space-y-1 pl-1 text-blue-800 dark:text-blue-300">
                   <li>
-                    <strong className="text-blue-950 dark:text-blue-100">指数严格区分原则</strong>：精准区分{' '}
-                    <span className="font-mono font-bold">纳斯达克100 (NDX 29,544.15)</span> 与{' '}
-                    <span className="font-mono font-bold">纳斯达克综合指数 (IXIC 26,506.99)</span>，杜绝把综合指数冒充百大权重指数。
+                    <strong className="text-blue-950 dark:text-blue-100">指数与品种口径严格对齐</strong>：区分{' '}
+                    <span className="font-mono font-bold">纳斯达克100 (NDX)</span> 与{' '}
+                    <span className="font-mono font-bold">纳斯达克综合 (IXIC)</span>，美债10年期以纽约官方昨收按基点 (bps) 计量，离岸人民币纯离岸三源互验。
                   </li>
                   <li>
                     <strong className="text-blue-950 dark:text-blue-100">点差容差机制</strong>：权益指数要求偏差 &lt; 0.05%；WTI 原油与 COMEX 期金存在国际交易所即期现货买卖点差（Bid/Ask spread）及跳动时差，允许偏差 &lt; 0.25% 判定为吻合。

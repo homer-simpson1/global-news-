@@ -1,0 +1,19 @@
+name = "global-news-intel-cron"
+main = "src/index.js"
+compatibility_date = "2024-09-23"
+
+[vars]
+SITE_BASE_URL = "https://global-news-8lp.pages.dev"
+GITHUB_REPO = "homer-simpson1/global-news-"
+GITHUB_BRANCH = "main"
+
+# 1. 每 1 分钟预热行情 / 每 2 分钟预热新闻写入 INTEL_KV
+# 2. 每日 UTC 23:58 (北京时间 07:58) 精准触发 GitHub workflow_dispatch 推送 Discord 晨报
+# 3. 每日 UTC 00:15 (北京时间 08:15) 幂等兜底检查，确保永不漏推
+[triggers]
+crons = ["* * * * *", "58 23 * * *", "15 0 * * *"]
+
+# 运行 deploy.ps1 后将自动回填创建好的 INTEL_KV id
+# [[kv_namespaces]]
+# binding = "INTEL_KV"
+# id = "<YOUR_KV_NAMESPACE_ID>"

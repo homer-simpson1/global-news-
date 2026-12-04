@@ -1,7 +1,36 @@
 /**
- * 时间差计算与时效性辅助工具
- * 用于动态判断电讯是 24 小时内的“一手速递”还是处于后续发酵期的“重点追踪/持续发酵”
+ * 时间差计算与时效性辅助工具（统一使用 Asia/Shanghai UTC+8 基准，彻底修复 Cloudflare Edge UTC 时区 8 小时错位）
  */
+
+const BJ_OFFSET_MS = 8 * 60 * 60 * 1000;
+
+export function getBeijingNowParts(nowMs = Date.now()): {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+} {
+  const bj = new Date(nowMs + BJ_OFFSET_MS);
+  return {
+    year: bj.getUTCFullYear(),
+    month: bj.getUTCMonth() + 1,
+    day: bj.getUTCDate(),
+    hour: bj.getUTCHours(),
+    minute: bj.getUTCMinutes(),
+    second: bj.getUTCSeconds(),
+  };
+}
+
+export function formatBeijingTime(date: Date = new Date(), withSeconds = false): string {
+  const p = getBeijingNowParts(date.getTime());
+  const hh = String(p.hour).padStart(2, '0');
+  const mm = String(p.minute).padStart(2, '0');
+  if (!withSeconds) return `${hh}:${mm}`;
+  const ss = String(p.second).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
+}
 
 export function getTimeDiffHours(dateStr: string): number {
   if (!dateStr) return 999;
@@ -9,7 +38,7 @@ export function getTimeDiffHours(dateStr: string): number {
 
   // 1. 相对时间处理
   if (str.includes('刚刚') || str.includes('秒前') || str.includes('分钟前')) {
-    return 0.5;
+    return 0.25;
   }
   const hourMatch = str.match(/(\d+)\s*小时前/);
   if (hourMatch) {
@@ -20,26 +49,33 @@ export function getTimeDiffHours(dateStr: string): number {
     return parseFloat(dayMatch[1]) * 24;
   }
 
-  // 2. 基准当前时间 (2026年9月8日)
-  const now = new Date();
+  const nowMs = Date.now();
+  const bjNow = getBeijingNowParts(nowMs);
 
-  // 3. 中文格式解析：例如 "9月8日 11:30" 或 "2026年9月8日 11:30"
-  const cnMatch = str.match(/(?:(\d{4})年)?\s*(\d{1,2})月(\d{1,2})日\s*(\d{1,2}):(\d{1,2})/);
+  // 2. 中文格式解析：例如 "12月4日 10:04" 或 "2026年12月4日 10:04"（一律按北京时间 UTC+8 解析！）
+  const cnMatch = str.match(/(?:(\d{4})年)?\s*(\d{1,2})月(\d{1,2})日(?:\s*(\d{1,2}):(\d{1,2}))?/);
   if (cnMatch) {
-    const year = cnMatch[1] ? parseInt(cnMatch[1], 10) : now.getFullYear();
+    let year = cnMatch[1] ? parseInt(cnMatch[1], 10) : bjNow.year;
     const month = parseInt(cnMatch[2], 10) - 1;
     const day = parseInt(cnMatch[3], 10);
-    const hour = parseInt(cnMatch[4], 10);
-    const minute = parseInt(cnMatch[5], 10);
-    const targetDate = new Date(year, month, day, hour, minute);
-    const diffHours = (now.getTime() - targetDate.getTime()) / (1000 * 60 * 60);
+    const hour = cnMatch[4] !== undefined ? parseInt(cnMatch[4], 10) : 0;
+    const minute = cnMatch[5] !== undefined ? parseInt(cnMatch[5], 10) : 0;
+
+    // 跨年兼容：若未标年份且解析出在未来 30 天以上（例如 1 月 1 日读到 12 月 31 日），自动回退一年
+    let targetUtcMs = Date.UTC(year, month, day, hour, minute) - BJ_OFFSET_MS;
+    if (!cnMatch[1] && targetUtcMs - nowMs > 30 * 24 * 3600 * 1000) {
+      year -= 1;
+      targetUtcMs = Date.UTC(year, month, day, hour, minute) - BJ_OFFSET_MS;
+    }
+
+    const diffHours = (nowMs - targetUtcMs) / (1000 * 60 * 60);
     return isNaN(diffHours) ? 999 : diffHours;
   }
 
-  // 4. 标准 ISO / RFC 字符串解析
+  // 3. 标准 ISO / RFC 字符串解析
   const parsed = Date.parse(str);
   if (!isNaN(parsed)) {
-    const diffHours = (now.getTime() - parsed) / (1000 * 60 * 60);
+    const diffHours = (nowMs - parsed) / (1000 * 60 * 60);
     return isNaN(diffHours) ? 999 : diffHours;
   }
 
@@ -53,24 +89,23 @@ export function isWithin24Hours(dateStr: string, timeWindow?: string): boolean {
   if (timeWindow === 'HISTORIC') return false;
   const diff = getTimeDiffHours(dateStr);
   if (diff >= 0 && diff <= 24) return true;
-  if (diff < 0) return true; // 时钟轻微漂移视为最新
+  if (diff < 0 && diff > -2) return true; // 轻微时钟漂移视为最新
   return false;
 }
 
 /**
- * 动态计算特大灾害持续追踪天数（基于始发日期与当前自然日历差动态递增，彻底告别写死静态天数不更新的缺陷）
- * 例如：始发于 2026年8月26日，截至 2026年9月11日，动态返回 17 天（进入第 17 天）
+ * 动态计算特大灾害持续追踪天数（基于北京时间自然日历差）
  */
 export function calculateTrackedDays(startDateStr?: string): number {
   if (!startDateStr) return 1;
-  const now = new Date();
-  let startYear = now.getFullYear();
+  const bjNow = getBeijingNowParts();
+  let startYear = bjNow.year;
   let startMonth = 8;
   let startDay = 26;
 
   const cnMatch = startDateStr.match(/(?:(\d{4})年)?\s*(\d{1,2})月(\d{1,2})日/);
   if (cnMatch) {
-    startYear = cnMatch[1] ? parseInt(cnMatch[1], 10) : now.getFullYear();
+    startYear = cnMatch[1] ? parseInt(cnMatch[1], 10) : bjNow.year;
     startMonth = parseInt(cnMatch[2], 10);
     startDay = parseInt(cnMatch[3], 10);
   } else {
@@ -83,10 +118,10 @@ export function calculateTrackedDays(startDateStr?: string): number {
   }
 
   const startUtc = Date.UTC(startYear, startMonth - 1, startDay);
-  const todayUtc = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+  const todayUtc = Date.UTC(bjNow.year, bjNow.month - 1, bjNow.day);
 
   const diffCalendarDays = Math.round((todayUtc - startUtc) / (1000 * 60 * 60 * 24));
-  // 始发当日即为第 1 天；随着每一天午夜跨过，天数自动 +1
   return Math.max(1, diffCalendarDays + 1);
 }
+
 

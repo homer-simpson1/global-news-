@@ -1,13 +1,23 @@
 name: Global Intelligence Morning Paper Cloud Scheduler (云端免开机全自动推送)
 
 on:
+  # 主触发通道由 Cloudflare Worker Cron 于每日北京时间 07:58 (UTC 23:58) 精准调用 workflow_dispatch；
+  # 保留 1 条 GitHub schedule (BJ 06:50) 仅作兜底备份（脚本内置 05:00-10:30 窗口熔断与先等后画逻辑，杜绝凌晨误发与旧图）
   schedule:
-    # Queue early (BJ 05:50 / 06:25) to absorb GitHub cron delay; script holds until 08:00 BJ before sending
-    - cron: '50 21 * * *'
-    - cron: '25 22 * * *'
+    - cron: '50 22 * * *'
   workflow_dispatch:
+    inputs:
+      force:
+        description: '跳过幂等锁与时间窗立即强制推送'
+        required: false
+        default: 'false'
+        type: string
+      wait_for_0800:
+        description: '若早于 08:00 BJ，先等待至 07:58:30 抓取实时数据并于 08:00:00 准点发出'
+        required: false
+        default: 'false'
+        type: string
 
-# Serialize runs so the second cron run sees the first one's success and skips (no duplicate push)
 concurrency:
   group: morning-paper
   cancel-in-progress: false
@@ -16,7 +26,7 @@ jobs:
   morning-paper:
     name: Generate & Dispatch Morning Paper to Discord
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 150
 
     permissions:
       contents: read
@@ -45,6 +55,8 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           API_BASE_URL: https://global-news-8lp.pages.dev
+          FORCE_SEND: ${{ github.event.inputs.force || 'false' }}
+          WAIT_FOR_0800: ${{ github.event.inputs.wait_for_0800 || 'false' }}
         run: |
           node scripts/send_discord_morning_paper.js
 

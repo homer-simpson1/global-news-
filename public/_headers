@@ -9,4 +9,4 @@
   Cache-Control: no-cache, must-revalidate
 
 /api/*
-  Cache-Control: public, max-age=30, s-maxage=60, stale-while-revalidate=300
+  X-Content-Type-Options: nosniff
