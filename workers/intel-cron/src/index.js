@@ -62,7 +62,7 @@ async function prewarmNews(env) {
   const t0 = Date.now();
   const res = await fetch(`${baseUrl}/api/news?force=true&_cron=${t0}`, {
     headers: { 'User-Agent': 'GlobalNews-CronWorker/2.0', 'Cache-Control': 'no-cache' },
-    signal: AbortSignal.timeout(20000),
+    signal: AbortSignal.timeout(25000),
   });
   if (!res.ok) throw new Error(`news HTTP ${res.status}`);
   const json = await res.json();
@@ -199,6 +199,7 @@ export default {
             prewarmQuotes(env)
               .then((r) => {
                 report.quotes = r;
+                report.quotesError = null;
               })
               .catch((e) => {
                 report.quotesError = e.message;
@@ -209,6 +210,7 @@ export default {
               prewarmNews(env)
                 .then((r) => {
                   report.news = r;
+                  report.newsError = null;
                 })
                 .catch((e) => {
                   report.newsError = e.message;

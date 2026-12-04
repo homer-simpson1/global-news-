@@ -22,3 +22,4 @@ scratch/
 *.tsbuildinfo
 tsconfig.tsbuildinfo
 .vercel/
+workers/intel-cron/package-lock.json
