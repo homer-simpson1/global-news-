@@ -14,6 +14,6 @@ GITHUB_BRANCH = "main"
 crons = ["* * * * *", "58 23 * * *", "15 0 * * *"]
 
 # 运行 deploy.ps1 后将自动回填创建好的 INTEL_KV id
-# [[kv_namespaces]]
-# binding = "INTEL_KV"
-# id = "<YOUR_KV_NAMESPACE_ID>"
+[[kv_namespaces]]
+binding = "INTEL_KV"
+id = "9c34a47599824f729f0ecce52b6c8216"
