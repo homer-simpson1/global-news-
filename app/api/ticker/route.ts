@@ -48,7 +48,7 @@ export async function GET(request: NextRequest) {
     const updatedAtBJ = formatBeijingTime(new Date());
 
     if (quotes.length > 0 && verificationSummary.passedCount >= 6) {
-      void writeKvEnvelope<CachedQuotesPayload>(
+      await writeKvEnvelope<CachedQuotesPayload>(
         QUOTES_KV_KEY,
         { quotes, verificationSummary },
         updatedAtBJ,

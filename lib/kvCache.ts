@@ -1,7 +1,8 @@
 /**
  * Cloudflare KV 边缘预热缓存安全读取适配器
  * - 在 Cloudflare Pages Edge Runtime 且绑定了 INTEL_KV 时毫秒级直出预热数据
- * - 在本地 next dev 或未绑定 KV 时自动静默回退为 null，不影响实时抓取链路
+ * - 写入时自动挂载 ctx.waitUntil()，避免响应返回后 Worker 立即取消未完成的 KV put
+ * - 在本地 next dev 或未绑定 KV 时自动静默回退为 null
  */
 
 export interface KvEnvelope<T> {
@@ -16,27 +17,34 @@ interface KvNamespaceLike {
   put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void>;
 }
 
-function getIntelKv(): KvNamespaceLike | null {
+interface CfRuntimeContext {
+  kv: KvNamespaceLike | null;
+  waitUntil?: (promise: Promise<any>) => void;
+}
+
+function getCfContext(): CfRuntimeContext {
   try {
-    // 1. Cloudflare Pages / next-on-pages context (runtime global symbol)
     const sym = Symbol.for('__cloudflare-request-context__');
-    const ctx = (globalThis as any)[sym];
-    if (ctx?.env?.INTEL_KV && typeof ctx.env.INTEL_KV.get === 'function') {
-      return ctx.env.INTEL_KV as KvNamespaceLike;
+    const cfCtx = (globalThis as any)[sym];
+    if (cfCtx?.env?.INTEL_KV && typeof cfCtx.env.INTEL_KV.get === 'function') {
+      const waitUntil =
+        typeof cfCtx?.ctx?.waitUntil === 'function'
+          ? (p: Promise<any>) => cfCtx.ctx.waitUntil(p)
+          : undefined;
+      return { kv: cfCtx.env.INTEL_KV as KvNamespaceLike, waitUntil };
     }
-    // 2. Direct process.env binding (Pages compatibility mode)
-    const procEnv = (typeof process !== 'undefined' ? (process as any).env : null);
+    const procEnv = typeof process !== 'undefined' ? (process as any).env : null;
     if (procEnv?.INTEL_KV && typeof procEnv.INTEL_KV.get === 'function') {
-      return procEnv.INTEL_KV as KvNamespaceLike;
+      return { kv: procEnv.INTEL_KV as KvNamespaceLike };
     }
   } catch {
-    // ignore in non-Cloudflare runtime
+    // ignore outside Cloudflare Edge runtime
   }
-  return null;
+  return { kv: null };
 }
 
 export async function readKvEnvelope<T>(key: string, maxAgeMs: number): Promise<KvEnvelope<T> | null> {
-  const kv = getIntelKv();
+  const { kv } = getCfContext();
   if (!kv) return null;
   try {
     const raw = await kv.get(key, 'json');
@@ -52,18 +60,27 @@ export async function readKvEnvelope<T>(key: string, maxAgeMs: number): Promise<
   }
 }
 
-export async function writeKvEnvelope<T>(key: string, data: T, updatedAtBJ: string, ttlSeconds = 900): Promise<void> {
-  const kv = getIntelKv();
+export async function writeKvEnvelope<T>(
+  key: string,
+  data: T,
+  updatedAtBJ: string,
+  ttlSeconds = 900
+): Promise<void> {
+  const { kv, waitUntil } = getCfContext();
   if (!kv) return;
-  try {
-    const payload: KvEnvelope<T> = {
-      updatedAtIso: new Date().toISOString(),
-      updatedAtMs: Date.now(),
-      updatedAtBJ,
-      data,
-    };
-    await kv.put(key, JSON.stringify(payload), { expirationTtl: ttlSeconds });
-  } catch {
-    // non-fatal background cache write
+  const payload: KvEnvelope<T> = {
+    updatedAtIso: new Date().toISOString(),
+    updatedAtMs: Date.now(),
+    updatedAtBJ,
+    data,
+  };
+  const putPromise = kv
+    .put(key, JSON.stringify(payload), { expirationTtl: ttlSeconds })
+    .catch(() => {});
+
+  if (waitUntil) {
+    waitUntil(putPromise);
+  } else {
+    await putPromise;
   }
 }

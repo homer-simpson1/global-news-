@@ -51,9 +51,9 @@ export async function GET(request: Request) {
     const { news, flashBriefs } = autoCorrectAllNews(rawNews, rawFlashBriefs);
     const updatedAtBJ = formatBeijingTime(new Date());
 
-    // 若绑定了 KV，同步回写最新快照供后续请求秒出
+    // 若绑定了 KV，同步回写最新快照供后续请求秒出（通过 ctx.waitUntil 保障可靠落盘）
     if (news.length > 0) {
-      void writeKvEnvelope<CachedNewsPayload>(NEWS_KV_KEY, { news, flashBriefs }, updatedAtBJ, 900);
+      await writeKvEnvelope<CachedNewsPayload>(NEWS_KV_KEY, { news, flashBriefs }, updatedAtBJ, 900);
     }
 
     const cacheControl = force
